@@ -1,26 +1,78 @@
-name: 'Run Narrative tests'
-description: 'Run Narrative tests via GitHub actions'
+name: 'Run Zorro tests'
+description: 'Trigger Zorro QA for this commit, and upload a mobile app build for the PR when apk-path is set'
 
 inputs:
   github-token:
-    description: 'Default GITHUB_TOKEN'
+    description: 'Default GITHUB_TOKEN; used to notify the Zorro GitHub App (repository_dispatch)'
     required: true
+  zorro-api-key:
+    description: 'Zorro API key with the builds:upload scope. Required when apk-path is set.'
+    required: false
+  zorro-api-url:
+    description: 'Zorro API base URL'
+    required: false
+    default: 'https://backend-web.trynarrative.com'
+  app-id:
+    description: 'Zorro app id the build belongs to (Apps page). Required when apk-path is set.'
+    required: false
+  apk-path:
+    description: 'Path to the APK your workflow just built. When set, it is uploaded to Zorro as this pull request''s build.'
+    required: false
 
 runs:
   using: 'composite'
   steps:
-    - name: Dispatch to Narrative App
+    - name: Upload the PR build to Zorro
+      if: inputs.apk-path != ''
+      shell: bash
+      env:
+        ZORRO_API_KEY: ${{ inputs.zorro-api-key }}
+        ZORRO_API_URL: ${{ inputs.zorro-api-url }}
+        APP_ID: ${{ inputs.app-id }}
+        APK_PATH: ${{ inputs.apk-path }}
+        # The PR head, not github.sha: on pull_request that is the merge commit,
+        # which never matches the commit Zorro's rows are keyed on.
+        HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      run: |
+        set -euo pipefail
+        : "${ZORRO_API_KEY:?zorro-api-key is required when apk-path is set}"
+        : "${APP_ID:?app-id is required when apk-path is set}"
+        [ -f "$APK_PATH" ] || { echo "apk-path not found: $APK_PATH"; exit 1; }
+        SIZE=$(stat -c%s "$APK_PATH" 2>/dev/null || stat -f%z "$APK_PATH")
+        BASE="${ZORRO_API_URL%/}/api/v1/cicd/builds"
+
+        echo "Registering $(basename "$APK_PATH") ($SIZE bytes) for $GITHUB_REPOSITORY@${HEAD_SHA:0:7}"
+        TICKET=$(curl -fsS -X POST "$BASE" \
+          -H "Authorization: Bearer $ZORRO_API_KEY" \
+          -H 'content-type: application/json' \
+          -d "$(jq -n --arg repo "$GITHUB_REPOSITORY" --arg sha "$HEAD_SHA" \
+                   --arg name "$(basename "$APK_PATH")" --argjson size "$SIZE" --arg app "$APP_ID" \
+                   '{repo:$repo, head_sha:$sha, filename:$name, size:$size, app_id:$app}')")
+        UPLOAD_URL=$(jq -r .upload_url <<<"$TICKET")
+        BUILD_ID=$(jq -r .build_id <<<"$TICKET")
+        CONTENT_TYPE=$(jq -r .content_type <<<"$TICKET")
+
+        echo "Uploading build $BUILD_ID"
+        curl -fsS -X PUT -H "content-type: $CONTENT_TYPE" --upload-file "$APK_PATH" "$UPLOAD_URL"
+
+        echo "Confirming"
+        curl -fsS -X POST "$BASE/$APP_ID/$BUILD_ID/complete" \
+          -H "Authorization: Bearer $ZORRO_API_KEY"
+        echo
+        echo "✅ Build uploaded. Zorro runs the PR's mobile tests on it."
+
+    - name: Notify the Zorro GitHub App
       env:
         GH_TOKEN: ${{ inputs.github-token }}
+      shell: bash
       run: |
-        echo "🚀 Pinging TryNarrative via native GitHub Webhook..."
-        
+        echo "🚀 Pinging Zorro via native GitHub Webhook..."
+
         gh api repos/${{ github.repository }}/dispatches \
           -f event_type="trynarrative_trigger" \
           -F client_payload[trigger_source]="${{ github.event_name }}" \
           -F client_payload[branch]="${{ github.ref_name }}" \
           -F client_payload[commit]="${{ github.event_name == 'pull_request' && github.event.pull_request.head.sha || github.sha }}" \
           -F client_payload[pr_number]="${{ github.event.pull_request.number || '' }}"
-          
-        echo "✅ Webhook fired! TryNarrative App will run your tests."
-      shell: bash
+
+        echo "✅ Webhook fired! Zorro will run your tests."
