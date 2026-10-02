@@ -33,6 +33,8 @@ runs:
         # The PR head, not github.sha: on pull_request that is the merge commit,
         # which never matches the commit Zorro's rows are keyed on.
         HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        ACTOR: ${{ github.actor }}
       run: |
         set -euo pipefail
         : "${ZORRO_API_KEY:?zorro-api-key is required when apk-path is set}"
@@ -47,7 +49,9 @@ runs:
           -H 'content-type: application/json' \
           -d "$(jq -n --arg repo "$GITHUB_REPOSITORY" --arg sha "$HEAD_SHA" \
                    --arg name "$(basename "$APK_PATH")" --argjson size "$SIZE" --arg app "$APP_ID" \
-                   '{repo:$repo, head_sha:$sha, filename:$name, size:$size, app_id:$app}')")
+                   --arg actor "$ACTOR" --arg pr "$PR_NUMBER" \
+                   '{repo:$repo, head_sha:$sha, filename:$name, size:$size, app_id:$app, actor:$actor}
+                    + (if $pr == "" then {} else {pr_number: ($pr|tonumber)} end)')")
         UPLOAD_URL=$(jq -r .upload_url <<<"$TICKET")
         BUILD_ID=$(jq -r .build_id <<<"$TICKET")
         CONTENT_TYPE=$(jq -r .content_type <<<"$TICKET")
